@@ -120,6 +120,10 @@ const e2ee = createVeniceE2EE({
 });
 ```
 
+Version 0.7.5 or later of `@phala/dcap-qvl` is required, which needs Node.js 18.17 or later. Versions up to 0.5.2 don't check that certificate revocation lists come from Intel ([GHSA-2cjj-h43h-m6xj](https://github.com/advisories/GHSA-2cjj-h43h-m6xj)).
+
+Session creation fails unless the TCB status is `UpToDate`, `SWHardeningNeeded`, `ConfigurationNeeded` or `ConfigurationAndSWHardeningNeeded`. This also applies to statuses returned by your own `dcapVerifier`.
+
 This adds ~500KB to browser bundles. For most use cases, the default binding checks + server cross-check are sufficient.
 
 ### `isE2EEModel(modelId)`

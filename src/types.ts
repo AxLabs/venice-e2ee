@@ -1,6 +1,9 @@
 /** Result of full DCAP quote signature and certificate chain verification. */
 export interface DcapVerifyResult {
-  /** TCB status: 'UpToDate', 'SWHardeningNeeded', 'OutOfDate', etc. */
+  /**
+   * TCB status. Only 'UpToDate', 'SWHardeningNeeded', 'ConfigurationNeeded' and
+   * 'ConfigurationAndSWHardeningNeeded' pass; any other value fails attestation.
+   */
   status: string;
   /** Intel security advisory IDs (e.g. 'INTEL-SA-00334') */
   advisoryIds: string[];

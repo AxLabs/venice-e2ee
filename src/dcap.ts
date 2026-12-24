@@ -32,7 +32,7 @@ async function loadPhala(): Promise<typeof import('@phala/dcap-qvl')> {
  * - Quote signature verification (ECDSA P-256)
  * - QE identity validation
  * - TCB level evaluation
- * - CRL checking
+ * - Revocation checking against CRLs signed by Intel
  *
  * @param pccsUrl - PCCS server URL for collateral fetching. Default: Phala PCCS (https://pccs.phala.network)
  */

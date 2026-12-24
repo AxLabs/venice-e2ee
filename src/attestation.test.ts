@@ -286,6 +286,36 @@ describe('verifyAttestation', () => {
     });
   });
 
+  it.each([
+    'UpToDate',
+    'SWHardeningNeeded',
+    'ConfigurationNeeded',
+    'ConfigurationAndSWHardeningNeeded',
+  ])('accepts TCB status %s', async (status) => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, async () => ({
+      status,
+      advisoryIds: [],
+    }));
+    expect(result.errors).toEqual([]);
+  });
+
+  it.each([
+    'OutOfDate',
+    'OutOfDateConfigurationNeeded',
+    'TDRelaunchAdvised',
+    'TDRelaunchAdvisedConfigurationNeeded',
+    'Revoked',
+    'Unknown',
+    'StatusAddedLater',
+  ])('rejects TCB status %s', async (status) => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, async () => ({
+      status,
+      advisoryIds: [],
+    }));
+    expect(result.errors).toEqual([expect.stringContaining(`TCB status is ${status}`)]);
+    expect(result.dcap?.status).toBe(status);
+  });
+
   it('reports dcap verifier failure', async () => {
     const failingVerifier = async () => {
       throw new Error('PCK cert chain invalid');
