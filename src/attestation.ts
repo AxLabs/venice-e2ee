@@ -70,6 +70,18 @@ const MIN_QUOTE_LEN = REPORT_DATA_OFFSET + REPORT_DATA_LEN; // 632 bytes
 
 const TDX_TEE_TYPE = 0x00000081;
 
+/**
+ * TCB statuses that pass verification. Everything else fails, including statuses
+ * a later verifier version may add. `TDRelaunchAdvised` is left out because it
+ * means the TD was launched on an out-of-date platform.
+ */
+const ACCEPTED_TCB_STATUSES: ReadonlySet<string> = new Set([
+  'UpToDate',
+  'SWHardeningNeeded',
+  'ConfigurationNeeded',
+  'ConfigurationAndSWHardeningNeeded',
+]);
+
 // ── Helpers ───────────────────────────────────────────────────────────
 
 /**
@@ -259,12 +271,8 @@ export async function verifyAttestation(
       : response.intel_quote;
     try {
       dcap = await dcapVerifier(fromHex(quoteHex));
-      // Reject revoked TCB; warn on out-of-date
-      const status = dcap.status;
-      if (status === 'Revoked') {
-        errors.push('DCAP verification: TCB status is Revoked');
-      } else if (status === 'OutOfDate' || status === 'OutOfDateConfigurationNeeded') {
-        errors.push(`DCAP verification: TCB status is ${status} — platform firmware may need updating`);
+      if (!ACCEPTED_TCB_STATUSES.has(dcap.status)) {
+        errors.push(`DCAP verification: TCB status is ${dcap.status}, which is not accepted`);
       }
     } catch (e) {
       errors.push(`DCAP verification failed: ${(e as Error).message}`);

@@ -89,13 +89,14 @@ When a DCAP verifier is injected (`createVeniceE2EE({ dcapVerifier })`):
 
 1. Verify the PCK certificate chain up to the pinned Intel SGX Root CA.
 2. Verify the QE report and quote signatures.
-3. Evaluate the TCB level and reject revoked platforms.
+3. Check for revoked certificates, using revocation lists whose Intel signature and dates are verified.
+4. Evaluate the TCB level and accept only a fixed list of statuses. Out-of-date, revoked and unknown statuses are rejected.
 
 ### Future work
 
 - TEE code-measurement (MRTD/RTMR) whitelisting once expected values are published.
 - NVIDIA GPU attestation.
-- CRL freshness policies and event-log replay.
+- Event-log replay.
 
 > **Important:** Level 1 binding checks confirm that fields *inside* a quote
 > match client-supplied values, but they do not by themselves prove the quote

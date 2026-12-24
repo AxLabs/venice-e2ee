@@ -36,7 +36,8 @@ guarantees it does — and does not — provide:
   with the DCAP verifier when a strong trust guarantee is required.
 - **Full DCAP verification (optional).** Inject a verifier via
   `createVeniceE2EE({ dcapVerifier })` to validate the PCK certificate chain,
-  quote signatures, and TCB level.
+  quote signatures, certificate revocation, and TCB level. Out-of-date, revoked
+  and unknown TCB statuses are rejected.
 - **Code-measurement whitelisting is not yet performed.** Even a fully
   signature-verified quote is not currently checked against a known-good TEE
   measurement (MRTD/RTMR). This is planned future work.
