@@ -76,21 +76,43 @@ export async function encryptMessage(
   return toHex(out);
 }
 
+/** Hex length of an empty message: 65-byte public key, 12-byte IV, 16-byte GCM tag. */
+const MIN_CIPHERTEXT_HEX_LENGTH = (65 + 12 + 16) * 2;
+
+/** True when `value` has the shape of an encrypted chunk: hex(pubKey || iv || ciphertext). */
+function looksEncrypted(value: string): boolean {
+  return (
+    value.length >= MIN_CIPHERTEXT_HEX_LENGTH &&
+    value.length % 2 === 0 &&
+    value.startsWith('04') && // uncompressed EC point
+    /^[0-9a-f]+$/i.test(value)
+  );
+}
+
+/**
+ * Decrypt one response chunk.
+ *
+ * Throws when the chunk is not encrypted, so a server that stops encrypting is
+ * detected instead of trusted. Empty and whitespace-only chunks are returned
+ * unchanged: Venice may send them in the clear and they carry no model output.
+ *
+ * @param allowPlaintext - Return unencrypted content as is instead of throwing.
+ */
 export async function decryptChunk(
   clientPrivateKey: Uint8Array,
-  hexString: string
+  hexString: string,
+  allowPlaintext = false
 ): Promise<string> {
-  // Short or non-hex content is plaintext passthrough (e.g. whitespace tokens)
-  if (
-    !hexString ||
-    hexString.length < 154 ||
-    !/^[0-9a-f]+$/i.test(hexString)
-  ) {
-    return hexString;
+  if (typeof hexString !== 'string') {
+    throw new TypeError('Venice E2EE response content must be a string');
+  }
+  if (hexString.trim() === '') return hexString;
+  if (!looksEncrypted(hexString)) {
+    if (allowPlaintext) return hexString;
+    // Never include the content: callers log this message.
+    throw new Error('Venice E2EE response contained unencrypted content');
   }
   const raw = fromHex(hexString);
-  // Verify uncompressed EC point prefix to avoid false-positive decryption attempts
-  if (raw[0] !== 0x04) return hexString;
   const serverEphemeralPubKey = toHex(raw.slice(0, 65));
   const iv = raw.slice(65, 77);
   const ciphertext = raw.slice(77);
