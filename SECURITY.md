@@ -40,10 +40,20 @@ guarantees it does — and does not — provide:
 - **Code-measurement whitelisting is not yet performed.** Even a fully
   signature-verified quote is not currently checked against a known-good TEE
   measurement (MRTD/RTMR). This is planned future work.
-- **Plaintext passthrough.** Short, non-hex stream chunks (e.g. whitespace
-  tokens) are surfaced as-is and are not authenticated by AES-GCM.
+- **Unencrypted responses are rejected.** Response content that is not encrypted
+  throws, unless `allowPlaintextResponses` is set. Whitespace-only chunks are
+  accepted in the clear because they carry no model output.
+- **Responses are encrypted, but their sender is not proven.** Each chunk is
+  encrypted to the client's public key with a fresh ephemeral key that the
+  attested signing key does not sign. The client's public key travels in a
+  request header, so Venice or anyone who can alter the traffic can produce
+  chunks that decrypt correctly. Chunks are not numbered either, so they can be
+  dropped, reordered, or replayed within a session. Fixing this needs a protocol
+  change by Venice.
 - **Tool-call metadata is plaintext.** Tool names, JSON schemas, call ids, and
   arguments are not part of the encrypted `content` channel — the enclave chat
   template reads them as JSON. Prompts and tool-result bodies are encrypted.
+  `delta.tool_calls` in a response is forwarded without any check, so treat it as
+  unauthenticated input before running a tool.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full verification design.

@@ -2,10 +2,41 @@ import { decryptChunk } from './crypto.js';
 import type { DecryptedStreamEvent, ToolCall } from './types.js';
 
 /**
+ * An error Venice reports as a `data: {"error": ...}` event after the stream has
+ * started, e.g. `stream_inactivity_timeout`. The HTTP status is already 200 by
+ * then, so this event is the only sign that the response failed.
+ */
+export class VeniceStreamError extends Error {
+  readonly code: string | number | null;
+  readonly type: string | null;
+  /** The `error` value exactly as received. */
+  readonly error: unknown;
+
+  constructor(error: unknown) {
+    const fields = (error && typeof error === 'object' ? error : {}) as Record<string, unknown>;
+    const detail = typeof error === 'string' ? error : fields.message;
+    super(
+      `Venice stream reported an error: ${typeof detail === 'string' && detail ? detail : 'unknown error'}`
+    );
+    this.name = 'VeniceStreamError';
+    this.code =
+      typeof fields.code === 'string' || typeof fields.code === 'number' ? fields.code : null;
+    this.type = typeof fields.type === 'string' ? fields.type : null;
+    this.error = error;
+  }
+}
+
+/**
  * Parse an SSE stream from Venice's chat completions endpoint and yield
  * structured events. Text in `delta.content` is decrypted. `delta.tool_calls`
  * and a non-null `finish_reason` are forwarded unchanged — tool-call metadata
  * is plaintext by Venice's E2EE rules.
+ *
+ * Throws instead of ending normally when the response cannot be trusted to be
+ * complete and encrypted: plaintext `delta.content` (unless
+ * `allowPlaintextResponses` is set), a malformed event, an error reported by
+ * Venice, or a stream that ends without `data: [DONE]`. Events already yielded
+ * are not withdrawn, so discard partial output when this throws.
  *
  * Usage:
  *   for await (const event of decryptSSEStream(response.body, session.privateKey)) {
@@ -14,34 +45,46 @@ import type { DecryptedStreamEvent, ToolCall } from './types.js';
  */
 export async function* decryptSSEStream(
   body: ReadableStream<Uint8Array>,
-  privateKey: Uint8Array
+  privateKey: Uint8Array,
+  allowPlaintextResponses = false
 ): AsyncGenerator<DecryptedStreamEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let ended = false;
 
   try {
-    while (true) {
+    while (!ended) {
       const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
+      ended = done;
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
-      buffer = lines.pop()!;
+      // At the end of the stream the remainder is the last line, not a partial one.
+      buffer = done ? '' : lines.pop()!;
 
       for (const line of lines) {
-        const parsed = await parseDataLine(line, privateKey);
-        if (parsed.status === 'done') return;
-        yield* yieldParsed(parsed);
+        const parsed = await parseDataLine(line, privateKey, allowPlaintextResponses);
+        switch (parsed.status) {
+          case 'ignore':
+            break;
+          case 'done':
+            return;
+          case 'events':
+            yield* parsed.events;
+            break;
+          default: {
+            const unexpected: never = parsed;
+            throw new Error(`Unhandled SSE parse result: ${JSON.stringify(unexpected)}`);
+          }
+        }
       }
     }
-
-    if (buffer.trim()) {
-      const parsed = await parseDataLine(buffer, privateKey);
-      if (parsed.status === 'done') return;
-      yield* yieldParsed(parsed);
-    }
+    // Leave the literal `[DONE]` out of the message: proxies forward it over SSE,
+    // where a client that searches for the sentinel would see a normal ending.
+    throw new Error('Venice stream ended early; the response is truncated');
   } finally {
+    // Stop the upstream response when we leave early; it is not read any further.
+    if (!ended) await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -56,6 +99,7 @@ interface UpstreamChoice {
 
 interface UpstreamEvent {
   choices?: UpstreamChoice[];
+  error?: unknown;
 }
 
 type ParsedLine =
@@ -63,50 +107,56 @@ type ParsedLine =
   | { status: 'done' }
   | { status: 'events'; events: DecryptedStreamEvent[] };
 
-async function* yieldParsed(parsed: ParsedLine): AsyncGenerator<DecryptedStreamEvent> {
-  switch (parsed.status) {
-    case 'ignore':
-    case 'done':
-      return;
-    case 'events':
-      for (const event of parsed.events) yield event;
-      return;
-    default: {
-      const unexpected: never = parsed;
-      throw new Error(`Unhandled SSE parse result: ${JSON.stringify(unexpected)}`);
-    }
-  }
-}
-
-async function parseDataLine(line: string, privateKey: Uint8Array): Promise<ParsedLine> {
-  if (!line.startsWith('data: ')) return { status: 'ignore' };
-  const data = line.slice(6).trim();
+async function parseDataLine(
+  line: string,
+  privateKey: Uint8Array,
+  allowPlaintext: boolean
+): Promise<ParsedLine> {
+  // The space after `data:` is optional in SSE.
+  if (!line.startsWith('data:')) return { status: 'ignore' };
+  const data = line.slice('data:'.length).trim();
   if (data === '[DONE]') return { status: 'done' };
   if (!data) return { status: 'ignore' };
 
-  let payload: UpstreamEvent;
-  try {
-    payload = JSON.parse(data) as UpstreamEvent;
-  } catch {
-    return { status: 'ignore' };
+  const payload = parseEvent(data);
+  if (payload.error !== undefined && payload.error !== null) {
+    throw new VeniceStreamError(payload.error);
   }
 
-  const events = await eventsFromPayload(payload, privateKey);
+  const events = await eventsFromPayload(payload, privateKey, allowPlaintext);
   if (events.length === 0) return { status: 'ignore' };
   return { status: 'events', events };
 }
 
+/** Parses one event. Skipping a broken one would silently drop the text it carried. */
+function parseEvent(data: string): UpstreamEvent {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data);
+  } catch {
+    payload = undefined;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Venice stream contained a malformed event; the response is incomplete');
+  }
+  return payload as UpstreamEvent;
+}
+
 async function eventsFromPayload(
   payload: UpstreamEvent,
-  privateKey: Uint8Array
+  privateKey: Uint8Array,
+  allowPlaintext: boolean
 ): Promise<DecryptedStreamEvent[]> {
   const choice = payload.choices?.[0];
   if (!choice) return [];
 
   const events: DecryptedStreamEvent[] = [];
   const content = choice.delta?.content;
-  if (typeof content === 'string') {
-    events.push({ kind: 'content', content: await decryptContent(privateKey, content) });
+  if (content !== undefined && content !== null) {
+    events.push({
+      kind: 'content',
+      content: await decryptContent(privateKey, content, allowPlaintext),
+    });
   }
 
   const toolCalls = choice.delta?.tool_calls;
@@ -121,9 +171,13 @@ async function eventsFromPayload(
   return events;
 }
 
-async function decryptContent(privateKey: Uint8Array, content: string): Promise<string> {
+async function decryptContent(
+  privateKey: Uint8Array,
+  content: string,
+  allowPlaintext: boolean
+): Promise<string> {
   try {
-    return await decryptChunk(privateKey, content);
+    return await decryptChunk(privateKey, content, allowPlaintext);
   } catch (e: unknown) {
     if (e instanceof DOMException && e.name === 'OperationError') {
       throw new Error(

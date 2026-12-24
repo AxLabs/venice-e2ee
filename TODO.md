@@ -33,13 +33,11 @@ document, not a changelog.
 
 ## Medium — Stream integrity
 
-- [ ] **Unauthenticated plaintext passthrough.**
-  `decryptChunk` (`src/crypto.ts`) returns content verbatim when it is `< 154`
-  chars, non-hex, or lacks the `0x04` EC-point prefix (intended for whitespace
-  tokens). These chunks bypass AES-GCM authentication, allowing a network/infra
-  attacker to inject arbitrary unauthenticated text into the decrypted stream.
-  Investigate constraining passthrough (e.g. only known whitespace tokens) or
-  documenting the limitation prominently.
+- [ ] **Plaintext `delta.tool_calls` is forwarded unchecked.**
+  `decryptSSEStream` (`src/stream.ts`) rejects unencrypted `delta.content`, but
+  yields `delta.tool_calls` as received. A server can put model output there in
+  the clear, or inject a call that an agent will run. Decide whether to reject
+  it by default once it is known if Venice sends it on E2EE streams.
 
 ## Medium — Concurrency / session lifecycle
 
@@ -92,6 +90,6 @@ session manager in `src/index.ts`.
 - Existing good practices to preserve: constant-time comparisons for nonce and
   address checks, zeroization of ECDH intermediates and session private keys,
   debug-mode TEE rejection, and nonce-based replay protection.
-- Several behaviors above (plaintext passthrough, empty HKDF salt, static
+- Several behaviors above (whitespace passthrough, empty HKDF salt, static
   session key) are required for Venice protocol interoperability — changing them
   may break compatibility and must be validated against the live API.

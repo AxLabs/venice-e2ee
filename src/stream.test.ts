@@ -4,7 +4,7 @@ import {
   deriveAESKey,
   encryptMessage,
 } from './crypto.js';
-import { decryptSSEStream } from './stream.js';
+import { decryptSSEStream, VeniceStreamError } from './stream.js';
 import type { DecryptedStreamEvent } from './types.js';
 
 async function collectEvents(
@@ -215,6 +215,163 @@ describe('decryptSSEStream', () => {
       { kind: 'tool_calls', tool_calls: [call] },
       { kind: 'finish', finish_reason: 'length' },
     ]);
+  });
+
+  describe('fails closed', () => {
+    const contentEvent = (content: unknown) => JSON.stringify({ choices: [{ delta: { content } }] });
+
+    /** Reads until the stream throws, keeping what was yielded before that. */
+    async function readUntilError(
+      stream: ReadableStream<Uint8Array>,
+      privateKey: Uint8Array,
+      allowPlaintext?: boolean
+    ): Promise<{ events: DecryptedStreamEvent[]; error: unknown }> {
+      const events: DecryptedStreamEvent[] = [];
+      try {
+        for await (const event of decryptSSEStream(stream, privateKey, allowPlaintext)) {
+          events.push(event);
+        }
+      } catch (error) {
+        return { events, error };
+      }
+      return { events, error: undefined };
+    }
+
+    function rawStream(text: string): ReadableStream<Uint8Array> {
+      return new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+    }
+
+    it('throws when the server switches to plaintext, without yielding it', async () => {
+      const client = generateKeypair();
+      const cipher = await encryptForStream('Hello', client.privateKey, client.pubKeyHex);
+      const { events, error } = await readUntilError(
+        createSSEStream([contentEvent(cipher), contentEvent('plain'), '[DONE]']),
+        client.privateKey
+      );
+      expect(events).toEqual([{ kind: 'content', content: 'Hello' }]);
+      expect(String(error)).toContain('unencrypted content');
+    });
+
+    it('returns plaintext when the caller opts in', async () => {
+      const client = generateKeypair();
+      const { events, error } = await readUntilError(
+        createSSEStream([contentEvent('plain'), '[DONE]']),
+        client.privateKey,
+        true
+      );
+      expect(error).toBeUndefined();
+      expect(events).toEqual([{ kind: 'content', content: 'plain' }]);
+    });
+
+    it('throws on content that is not a string', async () => {
+      const client = generateKeypair();
+      const { error } = await readUntilError(
+        createSSEStream([contentEvent([{ type: 'text', text: 'plain' }]), '[DONE]']),
+        client.privateKey
+      );
+      expect(error).toBeInstanceOf(TypeError);
+    });
+
+    it('throws on a failed authentication tag', async () => {
+      const client = generateKeypair();
+      const cipher = await encryptForStream('Hello', client.privateKey, client.pubKeyHex);
+      const tampered = cipher.slice(0, -1) + (cipher.endsWith('0') ? '1' : '0');
+      const { error } = await readUntilError(
+        createSSEStream([contentEvent(tampered), '[DONE]']),
+        client.privateKey
+      );
+      expect(String(error)).toContain('E2EE decryption failed');
+    });
+
+    it('decrypts events that omit the space after "data:"', async () => {
+      const client = generateKeypair();
+      const cipher = await encryptForStream('Hello', client.privateKey, client.pubKeyHex);
+      const { events, error } = await readUntilError(
+        rawStream(`data:${contentEvent(cipher)}\n\ndata:[DONE]\n\n`),
+        client.privateKey
+      );
+      expect(error).toBeUndefined();
+      expect(events).toEqual([{ kind: 'content', content: 'Hello' }]);
+    });
+
+    it('ignores comments, other SSE fields, and empty data lines', async () => {
+      const client = generateKeypair();
+      const { events, error } = await readUntilError(
+        rawStream(': keep-alive\r\n\r\nevent: ping\r\ndata:\r\n\r\ndata: [DONE]\r\n\r\n'),
+        client.privateKey
+      );
+      expect(error).toBeUndefined();
+      expect(events).toEqual([]);
+    });
+
+    it('accepts [DONE] without a trailing newline', async () => {
+      const client = generateKeypair();
+      const { error } = await readUntilError(rawStream('data: [DONE]'), client.privateKey);
+      expect(error).toBeUndefined();
+    });
+
+    it.each(['{"choices":[{', '"text"', '[]', 'null'])('throws on malformed event %s', async (event) => {
+      const client = generateKeypair();
+      const { error } = await readUntilError(createSSEStream([event, '[DONE]']), client.privateKey);
+      expect(String(error)).toContain('malformed event');
+    });
+
+    it('throws when the stream ends without [DONE]', async () => {
+      const client = generateKeypair();
+      const cipher = await encryptForStream('Hello', client.privateKey, client.pubKeyHex);
+      const { events, error } = await readUntilError(
+        rawStream(`data: ${contentEvent(cipher)}`),
+        client.privateKey
+      );
+      expect(events).toEqual([{ kind: 'content', content: 'Hello' }]);
+      expect(String(error)).toContain('truncated');
+      expect(String(error)).not.toContain('[DONE]');
+    });
+
+    it('throws a VeniceStreamError for an error event', async () => {
+      const client = generateKeypair();
+      const reported = { message: 'timed out', type: 'api_error', code: 'stream_inactivity_timeout' };
+      const { error } = await readUntilError(
+        createSSEStream([JSON.stringify({ error: reported }), '[DONE]']),
+        client.privateKey
+      );
+      expect(error).toBeInstanceOf(VeniceStreamError);
+      expect(error).toMatchObject({
+        message: 'Venice stream reported an error: timed out',
+        code: 'stream_inactivity_timeout',
+        type: 'api_error',
+        error: reported,
+      });
+    });
+
+    it('reports error events that carry a string or no details', async () => {
+      const client = generateKeypair();
+      const text = await readUntilError(createSSEStream(['{"error":"busy"}']), client.privateKey);
+      expect(String(text.error)).toContain('busy');
+      const empty = await readUntilError(createSSEStream(['{"error":{}}']), client.privateKey);
+      expect(String(empty.error)).toContain('unknown error');
+    });
+
+    it('cancels the upstream response when it stops reading early', async () => {
+      const client = generateKeypair();
+      let cancelled = false;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`data: ${contentEvent('plain')}\n\n`));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const { error } = await readUntilError(stream, client.privateKey);
+      expect(String(error)).toContain('unencrypted content');
+      expect(cancelled).toBe(true);
+    });
   });
 
   it('does not treat a null finish_reason as a terminal event', async () => {

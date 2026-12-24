@@ -138,26 +138,60 @@ describe('encrypt/decrypt roundtrip', () => {
   });
 });
 
-describe('decryptChunk passthrough', () => {
-  it('passes through empty string', async () => {
+describe('decryptChunk on unencrypted content', () => {
+  const unencrypted: Array<[string, string]> = [
+    ['short text', 'hello'],
+    ['long text', 'plain model output. '.repeat(20)],
+    ['short hex', 'deadbeef'],
+    ['hex one byte shorter than an empty message', '04' + 'a'.repeat(182)],
+    ['hex without an EC point prefix', '05' + 'a'.repeat(198)],
+    ['hex of odd length', '04' + 'a'.repeat(199)],
+    ['text padded with whitespace', '  hi\n'],
+  ];
+
+  it.each(unencrypted)('rejects %s', async (_name, content) => {
     const kp = generateKeypair();
-    expect(await decryptChunk(kp.privateKey, '')).toBe('');
+    await expect(decryptChunk(kp.privateKey, content)).rejects.toThrow('unencrypted content');
   });
 
-  it('passes through short strings', async () => {
+  it.each(unencrypted)('returns %s when plaintext is allowed', async (_name, content) => {
     const kp = generateKeypair();
-    expect(await decryptChunk(kp.privateKey, 'hello')).toBe('hello');
+    expect(await decryptChunk(kp.privateKey, content, true)).toBe(content);
   });
 
-  it('passes through whitespace', async () => {
+  it.each(['', ' ', '   ', '\n', '\r\n\t'])('accepts whitespace %j', async (content) => {
     const kp = generateKeypair();
-    expect(await decryptChunk(kp.privateKey, '   ')).toBe('   ');
+    expect(await decryptChunk(kp.privateKey, content)).toBe(content);
   });
 
-  it('passes through non-hex strings', async () => {
+  it('does not put the content in the error message', async () => {
     const kp = generateKeypair();
-    expect(await decryptChunk(kp.privateKey, 'not-hex-data!')).toBe(
-      'not-hex-data!'
-    );
+    const error = await decryptChunk(kp.privateKey, 'private answer').catch((e: unknown) => e);
+    expect(String(error)).not.toContain('private answer');
+  });
+
+  it('rejects content that is not a string', async () => {
+    const kp = generateKeypair();
+    await expect(
+      decryptChunk(kp.privateKey, [{ text: 'hi' }] as unknown as string)
+    ).rejects.toThrow(TypeError);
+  });
+
+  it('decrypts an encrypted empty message, the shortest valid chunk', async () => {
+    const client = generateKeypair();
+    const server = generateKeypair();
+    const key = await deriveAESKey(server.privateKey, client.pubKeyHex);
+    const chunk = await encryptMessage(key, server.publicKey, '');
+    expect(chunk).toHaveLength(186);
+    expect(await decryptChunk(client.privateKey, chunk)).toBe('');
+  });
+
+  it('still rejects a failed authentication tag when plaintext is allowed', async () => {
+    const client = generateKeypair();
+    const server = generateKeypair();
+    const key = await deriveAESKey(server.privateKey, client.pubKeyHex);
+    const chunk = await encryptMessage(key, server.publicKey, 'secret');
+    const tampered = chunk.slice(0, -1) + (chunk.endsWith('0') ? '1' : '0');
+    await expect(decryptChunk(client.privateKey, tampered, true)).rejects.toThrow();
   });
 });

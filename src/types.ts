@@ -29,6 +29,12 @@ export interface VeniceE2EEOptions {
    * ```
    */
   dcapVerifier?: DcapVerifier;
+  /**
+   * Return unencrypted response content as is instead of throwing. Default: false.
+   * With this on, a server that stops encrypting its responses goes unnoticed.
+   * Whitespace-only chunks are always accepted because they carry no model output.
+   */
+  allowPlaintextResponses?: boolean;
 }
 
 export interface E2EESession {

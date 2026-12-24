@@ -75,13 +75,14 @@ Creates an E2EE instance with session caching and attestation verification.
 | `sessionTTL` | `number` | `1800000` (30 min) | Session cache TTL in ms |
 | `verifyAttestation` | `boolean` | `true` | Verify TEE attestation on session creation |
 | `dcapVerifier` | `DcapVerifier` | — | Optional full DCAP verifier (see below) |
+| `allowPlaintextResponses` | `boolean` | `false` | Return unencrypted response content instead of throwing. Leave off unless you need it: with it on, a server that stops encrypting goes unnoticed |
 
 Returns an object with:
 
 - **`createSession(modelId)`** — Generates ephemeral keypair, fetches TEE attestation, verifies the TDX quote, derives AES key. Returns an `E2EESession` with attestation results. Throws if verification fails. Sessions are cached per model with a 30-minute TTL.
 - **`encrypt(messages, session)`** — Encrypts message `content`. `user` and `system` content is always ciphertext. Non-empty assistant and `tool` content (including tool results) is encrypted too. `tool_calls`, `tool_call_id`, and `name` are copied through in the clear, and `content: null` stays `null`. Returns `{ encryptedMessages, headers, veniceParameters }`.
-- **`decryptChunk(hexChunk, session)`** — Decrypts a single response chunk (hex-encoded ciphertext with embedded server ephemeral key).
-- **`decryptStream(body, session)`** — Async generator that parses an SSE stream and yields structured events: `{ kind: 'content', content }` (decrypted), `{ kind: 'tool_calls', tool_calls }` (unchanged), and `{ kind: 'finish', finish_reason }`. Handles per-chunk ephemeral keys, plaintext passthrough, and `[DONE]` sentinel.
+- **`decryptChunk(hexChunk, session)`** — Decrypts a single response chunk (hex-encoded ciphertext with embedded server ephemeral key). Throws if the chunk is not encrypted; empty and whitespace-only chunks are returned as is.
+- **`decryptStream(body, session)`** — Async generator that parses an SSE stream and yields structured events: `{ kind: 'content', content }` (decrypted), `{ kind: 'tool_calls', tool_calls }` (unchanged), and `{ kind: 'finish', finish_reason }`. Throws on unencrypted content, a malformed event, a stream that ends without `[DONE]`, or an error Venice reports mid-stream (`VeniceStreamError`, with Venice's `code` and `type`). Events yielded before the error are not withdrawn, so discard partial output.
 - **`clearSession()`** — Zeroizes the private key and clears the cached session.
 
 ## Attestation verification
@@ -189,6 +190,7 @@ Each response chunk uses a fresh server ephemeral key, so every chunk requires i
 - TDX quote signature chain (available via optional DCAP verifier)
 - NVIDIA GPU attestation
 - TEE code measurements (Venice doesn't publish expected values yet)
+- Who encrypted a response: chunks are not signed by the attested key (see [SECURITY.md](SECURITY.md))
 
 For the full trust model and known limitations, see [SECURITY.md](SECURITY.md). For the verification design and module layout, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

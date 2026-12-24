@@ -81,6 +81,7 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     sessionTTL = DEFAULT_SESSION_TTL,
     verifyAttestation: shouldVerify = true,
     dcapVerifier,
+    allowPlaintextResponses = false,
   } = options;
   let _session: E2EESession | null = null;
   let _pendingSession: Promise<E2EESession> | null = null;
@@ -179,14 +180,14 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     hexChunk: string,
     session: E2EESession
   ): Promise<string> {
-    return decryptChunk(session.privateKey, hexChunk);
+    return decryptChunk(session.privateKey, hexChunk, allowPlaintextResponses);
   }
 
   async function* decryptStream(
     body: ReadableStream<Uint8Array>,
     session: E2EESession
   ): AsyncGenerator<DecryptedStreamEvent> {
-    yield* decryptSSEStream(body, session.privateKey);
+    yield* decryptSSEStream(body, session.privateKey, allowPlaintextResponses);
   }
 
   function clearSession(): void {
@@ -230,4 +231,4 @@ export {
   toHex,
   fromHex,
 } from './crypto.js';
-export { decryptSSEStream } from './stream.js';
+export { decryptSSEStream, VeniceStreamError } from './stream.js';
