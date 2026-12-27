@@ -76,6 +76,13 @@ export async function encryptMessage(
   return toHex(out);
 }
 
+/** Throws when the private key was wiped, which is how a session ends. */
+export function assertNotWiped(privateKey: Uint8Array): void {
+  if (privateKey.every((byte) => byte === 0)) {
+    throw new Error('This Venice E2EE session has ended; create a new one');
+  }
+}
+
 /** Hex length of an empty message: 65-byte public key, 12-byte IV, 16-byte GCM tag. */
 const MIN_CIPHERTEXT_HEX_LENGTH = (65 + 12 + 16) * 2;
 
@@ -112,6 +119,7 @@ export async function decryptChunk(
     // Never include the content: callers log this message.
     throw new Error('Venice E2EE response contained unencrypted content');
   }
+  assertNotWiped(clientPrivateKey);
   const raw = fromHex(hexString);
   const serverEphemeralPubKey = toHex(raw.slice(0, 65));
   const iv = raw.slice(65, 77);

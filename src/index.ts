@@ -3,12 +3,14 @@ import {
   deriveAESKey,
   encryptMessage,
   decryptChunk,
+  assertNotWiped,
   toHex,
 } from './crypto.js';
 import { decryptSSEStream } from './stream.js';
 import {
   verifyAttestation,
   type AttestationResponse,
+  type AttestationResult,
 } from './attestation.js';
 import type {
   VeniceE2EEOptions,
@@ -25,6 +27,13 @@ const DEFAULT_SESSION_TTL = 30 * 60 * 1000; // 30 minutes
 
 /** Venice rejects plaintext `user` and `system` content when E2EE headers are set. */
 const CIPHERTEXT_ROLES = new Set(['user', 'system']);
+
+/** A model's public key and the attestation that vouches for it. Holds no secrets. */
+interface AttestedModel {
+  modelPubKeyHex: string;
+  attestation?: AttestationResult;
+  attestedAt: number;
+}
 
 async function encryptOne(msg: E2EEMessage, session: E2EESession): Promise<EncryptedMessage> {
   const encrypted: EncryptedMessage = {
@@ -83,8 +92,8 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     dcapVerifier,
     allowPlaintextResponses = false,
   } = options;
-  let _session: E2EESession | null = null;
-  let _pendingSession: Promise<E2EESession> | null = null;
+  const attestedModels = new Map<string, AttestedModel>();
+  const pendingAttestations = new Map<string, Promise<AttestedModel>>();
 
   async function fetchAttestation(
     modelId: string
@@ -100,27 +109,7 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     return { response, nonceBytes };
   }
 
-  async function createSession(modelId: string): Promise<E2EESession> {
-    if (
-      _session &&
-      _session.modelId === modelId &&
-      Date.now() - _session.created < sessionTTL
-    ) {
-      return _session;
-    }
-
-    // Deduplicate concurrent calls for the same session
-    if (_pendingSession) return _pendingSession;
-    _pendingSession = _createSessionInner(modelId);
-    try {
-      return await _pendingSession;
-    } finally {
-      _pendingSession = null;
-    }
-  }
-
-  async function _createSessionInner(modelId: string): Promise<E2EESession> {
-    const keypair = generateKeypair();
+  async function attestModel(modelId: string): Promise<AttestedModel> {
     const { response, nonceBytes } = await fetchAttestation(modelId);
 
     const modelPubKeyHex =
@@ -129,8 +118,7 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
       throw new Error('No signing key in attestation response');
     }
 
-    // Verify attestation if enabled
-    let attestation;
+    let attestation: AttestationResult | undefined;
     if (shouldVerify) {
       attestation = await verifyAttestation(response, nonceBytes, dcapVerifier);
       if (attestation.errors.length > 0) {
@@ -140,27 +128,60 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
       }
     }
 
-    const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
+    return { modelPubKeyHex, attestation, attestedAt: Date.now() };
+  }
 
-    // Zeroize old session private key before replacing
-    if (_session) _session.privateKey.fill(0);
+  /** Returns the cached model key, or attests the model once for all callers waiting for it. */
+  async function getAttestedModel(modelId: string): Promise<AttestedModel> {
+    const cached = attestedModels.get(modelId);
+    if (cached && Date.now() - cached.attestedAt < sessionTTL) return cached;
 
-    _session = {
-      ...keypair,
-      modelPubKeyHex,
-      aesKey,
-      modelId,
-      created: Date.now(),
-      attestation,
-    };
+    const pending = pendingAttestations.get(modelId);
+    if (pending) return pending;
 
-    return _session;
+    const attesting = attestModel(modelId);
+    pendingAttestations.set(modelId, attesting);
+    // After `clearSession` the entry is gone or belongs to a newer attestation,
+    // and this result must not go back into the cache.
+    const isCurrent = () => pendingAttestations.get(modelId) === attesting;
+    try {
+      const model = await attesting;
+      if (isCurrent()) attestedModels.set(modelId, model);
+      return model;
+    } finally {
+      if (isCurrent()) pendingAttestations.delete(modelId);
+    }
+  }
+
+  /**
+   * Every call returns a session with its own key pair, so no session can affect
+   * another one. Only the attested model key is shared.
+   */
+  async function createSession(modelId: string): Promise<E2EESession> {
+    const model = await getAttestedModel(modelId);
+    const keypair = generateKeypair();
+    try {
+      return {
+        ...keypair,
+        modelPubKeyHex: model.modelPubKeyHex,
+        aesKey: await deriveAESKey(keypair.privateKey, model.modelPubKeyHex),
+        modelId,
+        created: Date.now(),
+        attestation: model.attestation,
+      };
+    } catch (error) {
+      keypair.privateKey.fill(0);
+      // The model key is unusable, so the next call must not get it from the cache.
+      if (attestedModels.get(modelId) === model) attestedModels.delete(modelId);
+      throw error;
+    }
   }
 
   async function encrypt(
     messages: E2EEMessage[],
     session: E2EESession
   ): Promise<EncryptedPayload> {
+    assertNotWiped(session.privateKey);
     const encryptedMessages = await Promise.all(
       messages.map((msg) => encryptOne(msg, session))
     );
@@ -190,11 +211,18 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     yield* decryptSSEStream(body, session.privateKey, allowPlaintextResponses);
   }
 
+  /** Wipes the session's private key. Call it once the reply has been read. */
+  function endSession(session: E2EESession): void {
+    session.privateKey.fill(0);
+  }
+
+  /**
+   * Forgets all attested model keys, so the next `createSession` attests again.
+   * Existing sessions keep working until `endSession`.
+   */
   function clearSession(): void {
-    if (_session) {
-      _session.privateKey.fill(0);
-      _session = null;
-    }
+    attestedModels.clear();
+    pendingAttestations.clear();
   }
 
   return {
@@ -202,6 +230,7 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     encrypt,
     decryptChunk: decrypt,
     decryptStream,
+    endSession,
     clearSession,
   };
 }

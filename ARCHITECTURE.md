@@ -31,7 +31,7 @@ derived and decrypted independently.
 | `attestation.ts` | TDX quote parsing and binding checks (nonce, signing-key address, debug-mode rejection, server cross-check) |
 | `dcap.ts` | Optional adapter for full DCAP quote verification via an injectable verifier |
 | `stream.ts` | Server-Sent Events parser that yields decrypted text, tool-call deltas, and finish reasons |
-| `index.ts` | Public `createVeniceE2EE` factory, session lifecycle, and re-exports |
+| `index.ts` | Public `createVeniceE2EE` factory, attested model key cache, sessions, and re-exports |
 | `types.ts` | Shared public types |
 
 ## Public API
@@ -41,7 +41,7 @@ import { createVeniceE2EE } from '@axlabs/venice-e2ee';
 
 const e2ee = createVeniceE2EE({ apiKey: '...' });
 
-// Create a session: fetches attestation, verifies the TEE, derives keys.
+// Create a session for one request: a new key pair, and the attested model key.
 const session = await e2ee.createSession(modelId);
 
 // Encrypt messages for the Venice API.
@@ -53,13 +53,30 @@ for await (const event of e2ee.decryptStream(responseBody, session)) {
   // event.kind is 'content' | 'tool_calls' | 'finish'
 }
 
-// Session management.
+// Wipe this session's private key.
+e2ee.endSession(session);
+
+// Forget the attested model keys.
 e2ee.clearSession();
 ```
 
-Sessions are cached per model with a configurable TTL (30 minutes by default).
-Private keys are zeroized when a session is cleared or replaced, and ECDH
-intermediates are zeroized immediately after key derivation.
+### Sessions and parallel requests
+
+A session combines two keys with different lifetimes:
+
+| Key | Lifetime | Shared |
+|-----|----------|--------|
+| Model's public key, proven by attestation | Cached per model for `sessionTTL` (30 minutes by default) | By all sessions for that model |
+| Client's private key | One session, until `endSession` | Never |
+
+Attestation proves the model's key and does not involve the client's key, so
+one attestation can serve many sessions. Calls that need the same attestation at
+the same time share one request.
+
+Because sessions share no secret, creating one, an expired model key, and
+`clearSession` can't affect a reply that is still being decrypted. The library
+does not track sessions, so the caller ends them. ECDH intermediates are zeroized
+immediately after key derivation.
 
 ## Dependencies
 
@@ -112,6 +129,6 @@ When a DCAP verifier is injected (`createVeniceE2EE({ dcapVerifier })`):
 
 ## Testing
 
-- Unit tests cover crypto round-trips, attestation binding checks, SSE stream decryption (including tool-call deltas), and tool-message encryption.
+- Unit tests cover parallel sessions, crypto round-trips, attestation binding checks, SSE stream decryption (including tool-call deltas), and tool-message encryption.
 - An integration test runs against the live attestation and chat endpoints when
   `VENICE_API_KEY` is set in the environment.

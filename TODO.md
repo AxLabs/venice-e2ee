@@ -39,37 +39,6 @@ document, not a changelog.
   the clear, or inject a call that an agent will run. Decide whether to reject
   it by default once it is known if Venice sends it on E2EE streams.
 
-## Medium — Concurrency / session lifecycle
-
-The crypto paths (`encrypt`, `decryptChunk`, `decryptStream`) are
-concurrency-safe when they share a single, already-created session: they take an
-explicit `session` argument, only read `session.privateKey`, and use an
-immutable `CryptoKey` with per-call random IVs. The problems below are all in the
-session manager in `src/index.ts`.
-
-- [ ] **Session rotation / `clearSession` zeroizes a key that may still be in use.**
-  There is a single `_session` slot. `_createSessionInner` runs
-  `if (_session) _session.privateKey.fill(0)` before replacing the session, and
-  `clearSession` does the same. If an in-flight `decryptStream`/`decryptChunk`
-  still references that session object, its `privateKey` `Uint8Array` is wiped
-  in place, so subsequent per-chunk ECDH derives from an all-zero key and
-  decryption fails. Don't zeroize a session that may still be referenced — e.g.
-  only zeroize on explicit `clearSession`, track in-flight usage/refcount, or
-  drop the reference and let GC reclaim it on rotation.
-
-- [ ] **Single-slot cache cannot hold multiple model sessions at once.**
-  Because there is one `_session` slot, calling `createSession` for a second
-  model evicts (and zeroizes) the first. Two models cannot be used concurrently
-  through one `createVeniceE2EE` instance. Key the cache by `modelId` (a `Map`)
-  so independent model sessions coexist. (Workaround today: one instance per
-  model, or serialize.)
-
-- [ ] **Per-model concurrent session dedup.**
-  `if (_pendingSession) return _pendingSession` (`src/index.ts`) returns the
-  in-flight promise regardless of `modelId`, so overlapping `createSession`
-  calls for different models can resolve to the wrong session. Key the pending
-  promise by `modelId` (pairs naturally with the `Map`-based cache above).
-
 ## Low — Robustness / correctness
 
 - [ ] **Strict hex parsing in `fromHex`.**
@@ -78,10 +47,10 @@ session manager in `src/index.ts`.
   against `[0-9a-fA-F]{2}` (or check both characters) before parsing.
 
 - [ ] **Document AES-GCM IV/key usage bounds.**
-  Outgoing messages reuse a single static session AES key with random 96-bit
-  IVs. This is safe for chat-scale volumes but approaches the GCM birthday bound
-  at very high message counts. Document the limit (and the session TTL that
-  mitigates it).
+  All outgoing messages of a session use one AES key with random 96-bit IVs.
+  This is safe for chat-scale volumes but approaches the GCM birthday bound at
+  very high message counts. Document the limit for callers that use one session
+  for many requests.
 
 ## Notes
 
