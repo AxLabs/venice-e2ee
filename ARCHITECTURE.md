@@ -30,6 +30,10 @@ derived and decrypted independently.
 | `crypto.ts` | Key generation, ECDH + HKDF key derivation, AES-256-GCM encrypt/decrypt, hex helpers |
 | `attestation.ts` | TDX quote parsing and binding checks (nonce, signing-key address, debug-mode rejection, server cross-check) |
 | `dcap.ts` | Optional adapter for full DCAP quote verification via an injectable verifier |
+| `nvidia.ts` / `nras-jwks.ts` | Optional NVIDIA GPU evidence verification and NRAS token checks |
+| `receipt.ts` | Response-receipt verification against a caller-supplied trust anchor |
+| `aci.ts` / `session.ts` | ACI attestation reports and attested-session evidence |
+| `tools.ts` | Multipart content flattening and optional encrypted-channel tool-call helpers |
 | `stream.ts` | Server-Sent Events parser that yields decrypted text, tool-call deltas, and finish reasons |
 | `index.ts` | Public `createVeniceE2EE` factory, session lifecycle, and re-exports |
 | `types.ts` | Shared public types |

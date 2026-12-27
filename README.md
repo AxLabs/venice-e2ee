@@ -75,14 +75,20 @@ Creates an E2EE instance with session caching and attestation verification.
 | `sessionTTL` | `number` | `1800000` (30 min) | Session cache TTL in ms |
 | `verifyAttestation` | `boolean` | `true` | Verify TEE attestation on session creation |
 | `dcapVerifier` | `DcapVerifier` | — | Optional full DCAP verifier (see below) |
+| `requireDcap` | `boolean` | `false` | Fail unless the injected DCAP verifier succeeds |
+| `gpuVerifier` | `GpuVerifier` | — | Optional NVIDIA GPU evidence verifier (see below) |
+| `requireGpu` | `boolean` | `false` | Fail unless GPU evidence is present and the injected verifier succeeds |
+| `expectedMeasurements` | `ExpectedTdxMeasurements` | — | Allowlist selected TDX measurements; requires successful DCAP verification |
 | `allowPlaintextResponses` | `boolean` | `false` | Return unencrypted response content instead of throwing. Leave off unless you need it: with it on, a server that stops encrypting goes unnoticed |
 
 Returns an object with:
 
 - **`createSession(modelId)`** — Generates ephemeral keypair, fetches TEE attestation, verifies the TDX quote, derives AES key. Returns an `E2EESession` with attestation results. Throws if verification fails. Sessions are cached per model with a 30-minute TTL.
-- **`encrypt(messages, session)`** — Encrypts message `content`. `user` and `system` content is always ciphertext. Non-empty assistant and `tool` content (including tool results) is encrypted too. `tool_calls`, `tool_call_id`, and `name` are copied through in the clear, and `content: null` stays `null`. Returns `{ encryptedMessages, headers, veniceParameters }`.
+- **`encrypt(messages, session)`** — Encrypts message `content`. `user` and `system` content is always ciphertext. Non-empty assistant and `tool` content (including tool results) is encrypted too. Multipart text arrays from AI SDK and LangChain clients are flattened first. `tool_calls`, `tool_call_id`, and `name` are copied through in the clear, and `content: null` stays `null`. Returns `{ encryptedMessages, headers, veniceParameters }`.
 - **`decryptChunk(hexChunk, session)`** — Decrypts a single response chunk (hex-encoded ciphertext with embedded server ephemeral key). Throws if the chunk is not encrypted; empty and whitespace-only chunks are returned as is.
 - **`decryptStream(body, session)`** — Async generator that parses an SSE stream and yields structured events: `{ kind: 'content', content }` (decrypted), `{ kind: 'tool_calls', tool_calls }` (unchanged), and `{ kind: 'finish', finish_reason }`. Throws on unencrypted content, a malformed event, a stream that ends without `[DONE]`, or an error Venice reports mid-stream (`VeniceStreamError`, with Venice's `code` and `type`). Events yielded before the error are not withdrawn, so discard partial output.
+- **`attest(modelId)`** — Fetches Venice's raw compatibility attestation response. It is evidence, not a receipt trust anchor by itself.
+- **`fetchResponseSignature(modelId, requestId)`** — Fetches the signed receipt wrapper for a completion.
 - **`clearSession()`** — Zeroizes the private key and clears the cached session.
 
 ## Attestation verification
@@ -90,9 +96,11 @@ Returns an object with:
 Every `createSession` call fetches a TDX attestation quote from Venice and verifies it client-side:
 
 1. **Nonce binding** — confirms the client nonce appears in REPORTDATA (raw or SHA-256)
-2. **Signing key binding** — confirms the signing key's Ethereum address matches REPORTDATA
+2. **Signing key binding** — confirms the signing key's Ethereum address matches REPORTDATA, and that `signing_address` agrees with that key when present
 3. **Debug mode rejection** — rejects TEEs running in debug mode
 4. **Server cross-check** — flags inconsistencies with Venice's own verification results
+5. **Model binding** — confirms the evidence names the requested model
+6. **Quote version** — accepts Intel TDX Quote v4 and v5
 
 If any check fails, `createSession` throws with a descriptive error. The attestation result is available on `session.attestation`.
 
@@ -125,6 +133,30 @@ Version 0.7.5 or later of `@phala/dcap-qvl` is required, which needs Node.js 18.
 Session creation fails unless the TCB status is `UpToDate`, `SWHardeningNeeded`, `ConfigurationNeeded` or `ConfigurationAndSWHardeningNeeded`. This also applies to statuses returned by your own `dcapVerifier`.
 
 This adds ~500KB to browser bundles. For most use cases, the default binding checks + server cross-check are sufficient.
+
+Set `requireDcap: true` to fail session creation unless DCAP verification ran and succeeded.
+
+### GPU attestation (optional)
+
+When the attestation response carries an `nvidia_payload`, that GPU evidence can be checked against NVIDIA's root of trust:
+
+```js
+import { createNvidiaVerifier } from '@axlabs/venice-e2ee/nvidia';
+
+const e2ee = createVeniceE2EE({
+  apiKey: 'your-venice-api-key',
+  gpuVerifier: createNvidiaVerifier(),
+  requireGpu: true,
+});
+```
+
+The policy requires `eat_nonce` to match the nonce this session sent. GPU evidence and the TDX quote share only that nonce; they are not proven to come from the same machine.
+
+### Response receipts and ACI attestation
+
+`verifyReceipt()`, `verifyAciAttestation()`, and `verifyAttestedSession()` check Venice's signed completion receipts and the gateway's native ACI reports. Receipt verification fails closed unless the caller supplies an independently established workload identity and keyset digest. See the exported helpers for the trust-anchor rules.
+
+Optional helpers in the encrypted-channel tool-call parser (`parseToolCalls`, `ToolCallStreamParser`, `renderToolMessages`) remain available for models that emit tagged tool calls inside ciphertext. Native OpenAI `tool_calls` on the E2EE stream and in message history are still preserved.
 
 ### `isE2EEModel(modelId)`
 

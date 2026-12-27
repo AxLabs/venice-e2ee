@@ -38,9 +38,12 @@ guarantees it does — and does not — provide:
   `createVeniceE2EE({ dcapVerifier })` to validate the PCK certificate chain,
   quote signatures, certificate revocation, and TCB level. Out-of-date, revoked
   and unknown TCB statuses are rejected.
-- **Code-measurement whitelisting is not yet performed.** Even a fully
-  signature-verified quote is not currently checked against a known-good TEE
-  measurement (MRTD/RTMR). This is planned future work.
+- **Code-measurement allowlisting is optional.** Measurements are reported on
+  the attestation result. Callers with trusted expected values can enforce
+  `expectedMeasurements`; that policy requires successful DCAP verification.
+- **GPU attestation is optional.** An injected `gpuVerifier` checks
+  `nvidia_payload` against NVIDIA. A shared nonce does not prove the GPU and
+  the TDX quote came from the same machine.
 - **Unencrypted responses are rejected.** Response content that is not encrypted
   throws, unless `allowPlaintextResponses` is set. Whitespace-only chunks are
   accepted in the clear because they carry no model output.

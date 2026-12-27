@@ -6,6 +6,9 @@ import {
   toHex,
 } from './crypto.js';
 import { decryptSSEStream } from './stream.js';
+import { flattenMessageContent } from './tools.js';
+import { stripTrailingSlashes } from './url.js';
+import type { SignatureResponse } from './receipt.js';
 import {
   verifyAttestation,
   type AttestationResponse,
@@ -45,16 +48,22 @@ async function encryptOne(msg: E2EEMessage, session: E2EESession): Promise<Encry
  * Encrypt a non-empty body for every role so prompts and tool results stay
  * confidential. `null` stays `null`. An empty string is ciphertext only for
  * `user` and `system`; encrypting `""` on an assistant tool call makes the
- * TEE treat that turn as text.
+ * TEE treat that turn as text. Multipart text arrays are flattened first.
  */
 async function encryptContent(
   role: string,
-  content: string | null | undefined,
+  content: E2EEMessage['content'],
   session: E2EESession
 ): Promise<string | null> {
-  if (typeof content !== 'string') return null;
-  if (content.length === 0 && !CIPHERTEXT_ROLES.has(role)) return '';
-  return encryptMessage(session.aesKey, session.publicKey, content);
+  if (content === null || content === undefined) return null;
+  const text = flattenMessageContent(content);
+  if (typeof content === 'string' && content.length === 0 && !CIPHERTEXT_ROLES.has(role)) {
+    return '';
+  }
+  if (Array.isArray(content) && text.length === 0 && !CIPHERTEXT_ROLES.has(role)) {
+    return '';
+  }
+  return encryptMessage(session.aesKey, session.publicKey, text);
 }
 
 function copyToolCalls(toolCalls: ToolCall[] | undefined): ToolCall[] | undefined {
@@ -81,17 +90,33 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     sessionTTL = DEFAULT_SESSION_TTL,
     verifyAttestation: shouldVerify = true,
     dcapVerifier,
+    requireDcap = false,
+    gpuVerifier,
+    requireGpu = false,
+    expectedMeasurements,
     allowPlaintextResponses = false,
   } = options;
+  if (!shouldVerify && (requireDcap || requireGpu || expectedMeasurements)) {
+    throw new Error('Attestation policy cannot be required when verifyAttestation is false');
+  }
+  const normalizedBaseUrl = stripTrailingSlashes(baseUrl);
   let _session: E2EESession | null = null;
   let _pendingSession: Promise<E2EESession> | null = null;
+  let _pendingModelId: string | null = null;
+  let _sessionGeneration = 0;
+
+  function assertActivePrivateKey(privateKey: Uint8Array): void {
+    if (privateKey.length !== 32 || privateKey.every((byte) => byte === 0)) {
+      throw new Error('E2EE session has been cleared — create a new session and retry.');
+    }
+  }
 
   async function fetchAttestation(
     modelId: string
   ): Promise<{ response: AttestationResponse; nonceBytes: Uint8Array }> {
     const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
     const nonce = toHex(nonceBytes);
-    const url = `${baseUrl}/api/v1/tee/attestation?model=${encodeURIComponent(modelId)}&nonce=${nonce}`;
+    const url = `${normalizedBaseUrl}/api/v1/tee/attestation?model=${encodeURIComponent(modelId)}&nonce=${nonce}`;
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
@@ -109,52 +134,78 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
       return _session;
     }
 
-    // Deduplicate concurrent calls for the same session
-    if (_pendingSession) return _pendingSession;
-    _pendingSession = _createSessionInner(modelId);
+    // Deduplicate concurrent calls only when they target the same model.
+    if (_pendingSession && _pendingModelId === modelId) return _pendingSession;
+
+    const generation = ++_sessionGeneration;
+    const pending = _createSessionInner(modelId, generation);
+    _pendingSession = pending;
+    _pendingModelId = modelId;
     try {
-      return await _pendingSession;
+      return await pending;
     } finally {
-      _pendingSession = null;
+      if (_pendingSession === pending) {
+        _pendingSession = null;
+        _pendingModelId = null;
+      }
     }
   }
 
-  async function _createSessionInner(modelId: string): Promise<E2EESession> {
+  async function _createSessionInner(
+    modelId: string,
+    generation: number
+  ): Promise<E2EESession> {
     const keypair = generateKeypair();
-    const { response, nonceBytes } = await fetchAttestation(modelId);
+    try {
+      const { response, nonceBytes } = await fetchAttestation(modelId);
 
-    const modelPubKeyHex =
-      response.signing_key || response.signing_public_key;
-    if (!modelPubKeyHex) {
-      throw new Error('No signing key in attestation response');
-    }
-
-    // Verify attestation if enabled
-    let attestation;
-    if (shouldVerify) {
-      attestation = await verifyAttestation(response, nonceBytes, dcapVerifier);
-      if (attestation.errors.length > 0) {
-        throw new Error(
-          `TEE attestation verification failed:\n  - ${attestation.errors.join('\n  - ')}`
-        );
+      const modelPubKeyHex =
+        response.signing_key || response.signing_public_key;
+      if (!modelPubKeyHex) {
+        throw new Error('No signing key in attestation response');
       }
+
+      // Verify attestation if enabled
+      let attestation;
+      if (shouldVerify) {
+        attestation = await verifyAttestation(response, nonceBytes, {
+          dcapVerifier,
+          requireDcap,
+          gpuVerifier,
+          requireGpu,
+          expectedMeasurements,
+          expectedModelId: modelId,
+        });
+        if (attestation.errors.length > 0) {
+          throw new Error(
+            `TEE attestation verification failed:\n  - ${attestation.errors.join('\n  - ')}`
+          );
+        }
+      }
+
+      const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
+
+      const session: E2EESession = {
+        ...keypair,
+        modelPubKeyHex,
+        aesKey,
+        modelId,
+        created: Date.now(),
+        attestation,
+      };
+
+      // Only cache if no newer createSession or clearSession superseded this call.
+      if (generation === _sessionGeneration) {
+        // Zeroize old cached session private key before replacing.
+        if (_session) _session.privateKey.fill(0);
+        _session = session;
+      }
+
+      return session;
+    } catch (error) {
+      keypair.privateKey.fill(0);
+      throw error;
     }
-
-    const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
-
-    // Zeroize old session private key before replacing
-    if (_session) _session.privateKey.fill(0);
-
-    _session = {
-      ...keypair,
-      modelPubKeyHex,
-      aesKey,
-      modelId,
-      created: Date.now(),
-      attestation,
-    };
-
-    return _session;
   }
 
   async function encrypt(
@@ -180,6 +231,7 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     hexChunk: string,
     session: E2EESession
   ): Promise<string> {
+    assertActivePrivateKey(session.privateKey);
     return decryptChunk(session.privateKey, hexChunk, allowPlaintextResponses);
   }
 
@@ -187,10 +239,47 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
     body: ReadableStream<Uint8Array>,
     session: E2EESession
   ): AsyncGenerator<DecryptedStreamEvent> {
+    assertActivePrivateKey(session.privateKey);
     yield* decryptSSEStream(body, session.privateKey, allowPlaintextResponses);
   }
 
+  /**
+   * Fetch the signed receipt for a completion.
+   *
+   * `requestId` is Venice's completion `id`, not one a client made up. Pair the
+   * result with {@link verifyReceipt} and the attestation from the same model to
+   * prove the completion came from the attested enclave.
+   */
+  async function fetchResponseSignature(
+    modelId: string,
+    requestId: string
+  ): Promise<SignatureResponse> {
+    const url =
+      `${normalizedBaseUrl}/api/v1/tee/signature?model=${encodeURIComponent(modelId)}` +
+      `&request_id=${encodeURIComponent(requestId)}`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${apiKey}` } });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`TEE signature fetch failed (${res.status}): ${detail.slice(0, 200)}`);
+    }
+    return res.json() as Promise<SignatureResponse>;
+  }
+
+  /**
+   * Fetch the raw compatibility attestation response for a model.
+   *
+   * This response is not by itself a receipt trust anchor: Venice's legacy
+   * quote binds the E2EE key and nonce, not the ACI workload-keyset digest.
+   */
+  async function attest(modelId: string): Promise<AttestationResponse> {
+    const { response } = await fetchAttestation(modelId);
+    return response;
+  }
+
   function clearSession(): void {
+    _sessionGeneration++;
+    _pendingSession = null;
+    _pendingModelId = null;
     if (_session) {
       _session.privateKey.fill(0);
       _session = null;
@@ -199,9 +288,11 @@ export function createVeniceE2EE(options: VeniceE2EEOptions) {
 
   return {
     createSession,
+    attest,
     encrypt,
     decryptChunk: decrypt,
     decryptStream,
+    fetchResponseSignature,
     clearSession,
   };
 }
@@ -220,9 +311,80 @@ export type {
   DecryptedStreamEvent,
   DcapVerifier,
   DcapVerifyResult,
+  GpuVerifier,
+  GpuVerifyResult,
+  NvidiaGpuClaims,
+  ExpectedTdxMeasurements,
+  TdxMeasurements,
+  ContentPart,
 } from './types.js';
-export type { AttestationResponse, AttestationResult, ServerVerification } from './attestation.js';
-export { verifyAttestation, deriveEthAddress } from './attestation.js';
+export type {
+  AttestationResponse,
+  AttestationResult,
+  AttestationVerificationOptions,
+  ServerVerification,
+} from './attestation.js';
+export { verifyAttestation, deriveEthAddress, parseTdxQuote } from './attestation.js';
+export {
+  verifyReceipt,
+  receiptSigningBytes,
+  recoverReceiptSigner,
+  jcsStringify,
+  sha256Prefixed,
+  BODY_BINDING_CHECKS,
+  hashReceiptBody,
+  computeWorkloadId,
+  computeWorkloadKeysetDigest,
+} from './receipt.js';
+export {
+  ACI_ATTESTATION_PATH,
+  ACI_KEYSET_ENDORSEMENT_PURPOSE,
+  ACI_REPORT_DATA_PURPOSE,
+  aciKeysetEndorsementPayload,
+  aciReportData,
+  aciReportDataStatement,
+  establishAciTrustAnchor,
+  fetchAciAttestation,
+  generateAciNonce,
+  verifyAciAttestation,
+  verifyRelayedAciAttestation,
+} from './aci.js';
+export type {
+  AciAttestationReport,
+  AciAttestationResult,
+  AciCheck,
+  AciKeysetEndorsement,
+  VerifyAciAttestationOptions,
+} from './aci.js';
+export {
+  ACI_SESSIONS_PATH,
+  computeAttestedSessionId,
+  decodeSessionEvidence,
+  fetchAttestedSession,
+  verifyAttestedSession,
+} from './session.js';
+export type {
+  AciChannelBinding,
+  AciClaim,
+  AttestedSession,
+  AttestedSessionResult,
+  VerifyAttestedSessionOptions,
+} from './session.js';
+export type {
+  Receipt,
+  ReceiptEvent,
+  ReceiptCheck,
+  ReceiptVerification,
+  SignatureResponse,
+  WorkloadKeyset,
+  WorkloadIdentity,
+  WorkloadPublicKey,
+  KeysetKey,
+  ReceiptTrustAnchor,
+  ReceiptBody,
+  ReceiptResponseHashField,
+  VerifyReceiptOptions,
+} from './receipt.js';
 export {
   generateKeypair,
   deriveAESKey,
@@ -232,3 +394,23 @@ export {
   fromHex,
 } from './crypto.js';
 export { decryptSSEStream, VeniceStreamError } from './stream.js';
+export {
+  buildToolSystemPrompt,
+  renderToolMessages,
+  parseToolCalls,
+  generateToolCallId,
+  flattenMessageContent,
+  ToolCallStreamParser,
+  TOOL_CALL_OPEN,
+  TOOL_CALL_CLOSE,
+  TOOL_RESPONSE_OPEN,
+  TOOL_RESPONSE_CLOSE,
+} from './tools.js';
+export type {
+  ToolDefinition,
+  ToolFunctionDefinition,
+  ToolChoice,
+  ToolChatMessage,
+  ParseResult,
+  ToolParserOptions,
+} from './tools.js';

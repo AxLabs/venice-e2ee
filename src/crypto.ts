@@ -8,9 +8,9 @@ export function fromHex(hex: string): Uint8Array {
   if (hex.length % 2 !== 0) throw new Error('Invalid hex: odd length');
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < hex.length; i += 2) {
-    const byte = parseInt(hex.substring(i, i + 2), 16);
-    if (Number.isNaN(byte)) throw new Error(`Invalid hex character at position ${i}`);
-    bytes[i / 2] = byte;
+    const pair = hex.substring(i, i + 2);
+    if (!/^[0-9a-f]{2}$/i.test(pair)) throw new Error(`Invalid hex character at position ${i}`);
+    bytes[i / 2] = parseInt(pair, 16);
   }
   return bytes;
 }
@@ -20,17 +20,28 @@ export function generateKeypair(): {
   publicKey: Uint8Array;
   pubKeyHex: string;
 } {
-  const privateKey = utils.randomPrivateKey();
+  const privateKey = utils.randomSecretKey();
   const publicKey = getPublicKey(privateKey, false); // uncompressed = 65 bytes
   const pubKeyHex = toHex(publicKey);
   return { privateKey, publicKey, pubKeyHex };
+}
+
+function normalizePublicKeyHex(hex: string): string {
+  let clean = hex.trim();
+  if (clean.startsWith('0x') || clean.startsWith('0X')) clean = clean.slice(2);
+  if (clean.length === 128) clean = '04' + clean;
+  return clean;
 }
 
 export async function deriveAESKey(
   myPrivateKey: Uint8Array,
   theirPublicKeyHex: string
 ): Promise<CryptoKey> {
-  const sharedPoint = getSharedSecret(myPrivateKey, theirPublicKeyHex, false);
+  const sharedPoint = getSharedSecret(
+    myPrivateKey,
+    fromHex(normalizePublicKeyHex(theirPublicKeyHex)),
+    false
+  );
   const xCoord = sharedPoint.slice(1, 33); // 32-byte x-coordinate
   try {
     const hkdfKey = await crypto.subtle.importKey(
@@ -63,6 +74,9 @@ export async function encryptMessage(
   clientPubKeyBytes: Uint8Array,
   plaintext: string
 ): Promise<string> {
+  if (clientPubKeyBytes.length !== 65 || clientPubKeyBytes[0] !== 0x04) {
+    throw new Error('Client public key must be 65 uncompressed bytes starting with 0x04');
+  }
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv },

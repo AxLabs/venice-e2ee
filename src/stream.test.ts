@@ -385,4 +385,18 @@ describe('decryptSSEStream', () => {
     const decoded = await collectEvents(createSSEStream(events), client.privateKey);
     expect(decoded).toEqual([{ kind: 'finish', finish_reason: 'stop' }]);
   });
+
+  it('throws when an unterminated SSE line exceeds the buffer cap', async () => {
+    const client = generateKeypair();
+    const huge = `data: ${'a'.repeat(16 * 1024 * 1024 + 1)}`;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(huge));
+        controller.close();
+      },
+    });
+    await expect(collectEvents(stream, client.privateKey)).rejects.toThrow(
+      'maximum SSE line buffer size'
+    );
+  });
 });

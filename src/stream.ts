@@ -26,6 +26,8 @@ export class VeniceStreamError extends Error {
   }
 }
 
+const MAX_LINE_BUFFER_CHARS = 16 * 1024 * 1024; // 16 MiB cap on an unterminated SSE line
+
 /**
  * Parse an SSE stream from Venice's chat completions endpoint and yield
  * structured events. Text in `delta.content` is decrypted. `delta.tool_calls`
@@ -34,9 +36,10 @@ export class VeniceStreamError extends Error {
  *
  * Throws instead of ending normally when the response cannot be trusted to be
  * complete and encrypted: plaintext `delta.content` (unless
- * `allowPlaintextResponses` is set), a malformed event, an error reported by
- * Venice, or a stream that ends without `data: [DONE]`. Events already yielded
- * are not withdrawn, so discard partial output when this throws.
+ * `allowPlaintextResponses` is set), a malformed event, a stream that ends
+ * without `data: [DONE]`, an unterminated SSE line over 16 MiB, or an error
+ * Venice reports mid-stream. Events already yielded are not withdrawn, so
+ * discard partial output when this throws.
  *
  * Usage:
  *   for await (const event of decryptSSEStream(response.body, session.privateKey)) {
@@ -50,6 +53,9 @@ export async function* decryptSSEStream(
 ): AsyncGenerator<DecryptedStreamEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
+  // Snapshot the private key so an external session refresh/zeroization cannot
+  // break an active stream mid-flight; zeroize this copy in finally.
+  const streamKey = new Uint8Array(privateKey);
   let buffer = '';
   let ended = false;
 
@@ -58,12 +64,15 @@ export async function* decryptSSEStream(
       const { done, value } = await reader.read();
       ended = done;
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_LINE_BUFFER_CHARS) {
+        throw new Error('Venice stream exceeded maximum SSE line buffer size');
+      }
       const lines = buffer.split('\n');
       // At the end of the stream the remainder is the last line, not a partial one.
       buffer = done ? '' : lines.pop()!;
 
       for (const line of lines) {
-        const parsed = await parseDataLine(line, privateKey, allowPlaintextResponses);
+        const parsed = await parseDataLine(line, streamKey, allowPlaintextResponses);
         switch (parsed.status) {
           case 'ignore':
             break;
@@ -83,6 +92,7 @@ export async function* decryptSSEStream(
     // where a client that searches for the sentinel would see a normal ending.
     throw new Error('Venice stream ended early; the response is truncated');
   } finally {
+    streamKey.fill(0);
     // Stop the upstream response when we leave early; it is not read any further.
     if (!ended) await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -179,9 +189,10 @@ async function decryptContent(
   try {
     return await decryptChunk(privateKey, content, allowPlaintext);
   } catch (e: unknown) {
-    if (e instanceof DOMException && e.name === 'OperationError') {
+    if ((e instanceof DOMException || e instanceof Error) && e.name === 'OperationError') {
       throw new Error(
-        'E2EE decryption failed — session may be stale. Clear the session and retry.'
+        'E2EE decryption failed — session may be stale. Clear the session and retry.',
+        { cause: e }
       );
     }
     throw e;

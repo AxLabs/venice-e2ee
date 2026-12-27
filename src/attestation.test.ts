@@ -6,6 +6,7 @@ import {
   type AttestationResponse,
 } from './attestation.js';
 import { toHex, fromHex } from './crypto.js';
+import type { GpuVerifyResult } from './types.js';
 
 // ── Helpers to build mock TDX quotes ──────────────────────────────────
 
@@ -101,7 +102,7 @@ describe('deriveEthAddress', () => {
 
 describe('verifyAttestation', () => {
   // Generate a test keypair and derive its Ethereum address
-  const privKey = utils.randomPrivateKey();
+  const privKey = utils.randomSecretKey();
   const pubKey = getPublicKey(privKey, false);
   const pubKeyHex = toHex(pubKey);
   const ethAddr = deriveEthAddress(pubKeyHex);
@@ -140,6 +141,30 @@ describe('verifyAttestation', () => {
     expect(result.signingKeyBound).toBe(true);
     expect(result.debugMode).toBe(false);
     expect(result.serverTdxValid).toBe(true);
+    expect(result.verificationLevel).toBe('binding');
+    expect(result.dcapVerified).toBe(false);
+    expect(result.measurements?.mrTd).toBe('0'.repeat(96));
+  });
+
+  it('accepts the documented base64 quote representation', async () => {
+    const response = makeResponse();
+    const quoteBytes = fromHex(response.intel_quote!);
+    response.intel_quote = btoa(String.fromCharCode(...quoteBytes));
+    const result = await verifyAttestation(response, clientNonce);
+    expect(result.errors).toEqual([]);
+    expect(result.verificationLevel).toBe('binding');
+  });
+
+  it('rejects a mismatched attested model', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      expectedModelId: 'e2ee-other-model',
+    });
+    expect(result.errors).toContainEqual(expect.stringContaining('model mismatch'));
+  });
+
+  it('rejects a negative top-level server verification result', async () => {
+    const result = await verifyAttestation(makeResponse({ verified: false }), clientNonce);
+    expect(result.errors).toContainEqual(expect.stringContaining('server-side'));
   });
 
   it('fails on nonce mismatch', async () => {
@@ -213,6 +238,188 @@ describe('verifyAttestation', () => {
     );
   });
 
+  it('rejects negative server-reported GPU evidence', async () => {
+    const response = makeResponse();
+    response.server_verification!.nvidia = { valid: false, error: 'GPU evidence invalid' };
+    const result = await verifyAttestation(response, clientNonce);
+    expect(result.errors).toContainEqual(expect.stringContaining('NVIDIA attestation'));
+  });
+
+  // ── GPU attestation policy ──────────────────────────────────────────
+  //
+  // The verifier is stubbed here on purpose: these tests are about what the
+  // policy does with NVIDIA's answer, not about reaching NVIDIA.
+
+  const GPU_PAYLOAD = JSON.stringify({ arch: 'HOPPER', evidence_list: [] });
+
+  function gpuResult(overrides: Partial<GpuVerifyResult> = {}): GpuVerifyResult {
+    return {
+      overallResult: true,
+      eatNonce: toHex(clientNonce),
+      arch: 'HOPPER',
+      gpus: {
+        'GPU-0': {
+          hwModel: 'GH100',
+          secureBoot: true,
+          debugStatus: 'disabled',
+          measurementResult: 'success',
+          reportNonceMatch: true,
+          eatNonce: toHex(clientNonce),
+        },
+      },
+      tokensVerified: false,
+      rawTokens: { overall: 'a.b.c', perGpu: { 'GPU-0': 'a.b.c' } },
+      ...overrides,
+    };
+  }
+
+  const gpuVerifier = (result = gpuResult()) => async () => result;
+
+  it('accepts GPU evidence NVIDIA vouches for with a matching nonce', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier() }
+    );
+    expect(result.errors).toEqual([]);
+    expect(result.gpuVerified).toBe(true);
+    expect(result.gpu?.arch).toBe('HOPPER');
+  });
+
+  it('rejects GPU evidence whose eat_nonce belongs to another request', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(gpuResult({ eatNonce: 'b'.repeat(64) })) }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('eat_nonce does not match'));
+    expect(result.gpuVerified).toBe(false);
+  });
+
+  it('rejects GPU evidence with no eat_nonce at all', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(gpuResult({ eatNonce: null })) }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('no eat_nonce'));
+  });
+
+  it('rejects a negative overall verdict from NVIDIA', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(gpuResult({ overallResult: false })) }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('did not vouch'));
+  });
+
+  it('rejects a GPU in debug mode', async () => {
+    const bad = gpuResult();
+    bad.gpus['GPU-0'].debugStatus = 'enabled';
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(bad) }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('debug mode disabled'));
+  });
+
+  it('rejects a GPU with secure boot off or failed measurements', async () => {
+    const bad = gpuResult();
+    bad.gpus['GPU-0'].secureBoot = false;
+    bad.gpus['GPU-0'].measurementResult = 'failure';
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(bad) }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('secure boot enabled'));
+    expect(result.errors).toContainEqual(expect.stringContaining('reference values'));
+  });
+
+  it('fails closed when required per-GPU security claims are missing', async () => {
+    const bad = gpuResult();
+    bad.gpus['GPU-0'].secureBoot = null;
+    bad.gpus['GPU-0'].debugStatus = null;
+    bad.gpus['GPU-0'].measurementResult = null;
+    bad.gpus['GPU-0'].reportNonceMatch = null;
+    bad.gpus['GPU-0'].eatNonce = null;
+
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(bad) }
+    );
+
+    expect(result.gpuVerified).toBe(false);
+    expect(result.errors).toContainEqual(expect.stringContaining('secboot=missing'));
+    expect(result.errors).toContainEqual(expect.stringContaining('dbgstat=missing'));
+    expect(result.errors).toContainEqual(expect.stringContaining('measres=missing'));
+    expect(result.errors).toContainEqual(expect.stringContaining('nonce-match=missing'));
+    expect(result.errors).toContainEqual(expect.stringContaining('GPU GPU-0 token carries no eat_nonce'));
+  });
+
+  it('rejects a per-GPU token whose eat_nonce belongs to another request', async () => {
+    const bad = gpuResult();
+    bad.gpus['GPU-0'].eatNonce = 'b'.repeat(64);
+
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(bad) }
+    );
+
+    expect(result.gpuVerified).toBe(false);
+    expect(result.errors).toContainEqual(
+      expect.stringContaining('GPU GPU-0 token eat_nonce does not match')
+    );
+  });
+
+  it('rejects a verdict that names no GPUs', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: gpuVerifier(gpuResult({ gpus: {} })) }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('no per-GPU claims'));
+  });
+
+  it('surfaces a verifier that throws instead of swallowing it', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { gpuVerifier: async () => { throw new Error('NRAS unreachable'); } }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('NRAS unreachable'));
+    expect(result.gpuVerified).toBe(false);
+  });
+
+  it('ignores GPU policy when no evidence is served and requireGpu is off', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      gpuVerifier: gpuVerifier(),
+    });
+    expect(result.errors).toEqual([]);
+    expect(result.gpuVerified).toBe(false);
+  });
+
+  it('requireGpu fails closed when the response carries no GPU evidence', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      gpuVerifier: gpuVerifier(),
+      requireGpu: true,
+    });
+    expect(result.errors).toContainEqual(expect.stringContaining('carried no GPU evidence'));
+  });
+
+  it('requireGpu fails closed when no verifier was supplied', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ nvidia_payload: GPU_PAYLOAD }),
+      clientNonce,
+      { requireGpu: true }
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('no gpuVerifier was provided'));
+  });
+
   it('detects client/server binding inconsistency', async () => {
     const wrongAddr = crypto.getRandomValues(new Uint8Array(20));
     const reportData = buildReportData(wrongAddr, clientNonce);
@@ -284,36 +491,43 @@ describe('verifyAttestation', () => {
       status: 'UpToDate',
       advisoryIds: ['INTEL-SA-00334'],
     });
+    expect(result.dcapVerified).toBe(true);
+    expect(result.verificationLevel).toBe('dcap');
   });
 
-  it.each([
-    'UpToDate',
-    'SWHardeningNeeded',
-    'ConfigurationNeeded',
-    'ConfigurationAndSWHardeningNeeded',
-  ])('accepts TCB status %s', async (status) => {
-    const result = await verifyAttestation(makeResponse(), clientNonce, async () => ({
-      status,
-      advisoryIds: [],
-    }));
+  it('enforces an explicit DCAP requirement', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      requireDcap: true,
+    });
+    expect(result.errors).toContainEqual(expect.stringContaining('no dcapVerifier'));
+    expect(result.verificationLevel).toBe('binding');
+  });
+
+  it('reports and validates caller-supplied measurements', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      dcapVerifier: async () => ({ status: 'UpToDate', advisoryIds: [] }),
+      expectedMeasurements: { mrTd: '0'.repeat(96) },
+    });
     expect(result.errors).toEqual([]);
+    expect(result.measurementsVerified).toBe(true);
+    expect(result.verificationLevel).toBe('measured');
   });
 
-  it.each([
-    'OutOfDate',
-    'OutOfDateConfigurationNeeded',
-    'TDRelaunchAdvised',
-    'TDRelaunchAdvisedConfigurationNeeded',
-    'Revoked',
-    'Unknown',
-    'StatusAddedLater',
-  ])('rejects TCB status %s', async (status) => {
-    const result = await verifyAttestation(makeResponse(), clientNonce, async () => ({
-      status,
-      advisoryIds: [],
-    }));
-    expect(result.errors).toEqual([expect.stringContaining(`TCB status is ${status}`)]);
-    expect(result.dcap?.status).toBe(status);
+  it('does not accept a measurement allowlist on an unverified quote', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      expectedMeasurements: { mrTd: '0'.repeat(96) },
+    });
+    expect(result.measurementsVerified).toBe(true);
+    expect(result.verificationLevel).toBe('binding');
+    expect(result.errors).toContainEqual(expect.stringContaining('requires successful DCAP'));
+  });
+
+  it('rejects a measurement mismatch', async () => {
+    const result = await verifyAttestation(makeResponse(), clientNonce, {
+      expectedMeasurements: { mrTd: 'f'.repeat(96) },
+    });
+    expect(result.measurementsVerified).toBe(false);
+    expect(result.errors).toContainEqual(expect.stringContaining('mrTd'));
   });
 
   it('reports dcap verifier failure', async () => {
@@ -331,8 +545,178 @@ describe('verifyAttestation', () => {
     expect(result.dcap).toBeUndefined();
   });
 
+  it('rejects an unknown DCAP TCB status', async () => {
+    const result = await verifyAttestation(
+      makeResponse(),
+      clientNonce,
+      async () => ({ status: 'Unknown', advisoryIds: [] })
+    );
+    expect(result.dcapVerified).toBe(false);
+    expect(result.errors).toContainEqual(expect.stringContaining('unacceptable TCB status'));
+  });
+
   it('skips dcap when no verifier provided', async () => {
     const result = await verifyAttestation(makeResponse(), clientNonce);
     expect(result.dcap).toBeUndefined();
+  });
+
+  it('rejects a signing_address that disagrees with signing_key', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ signing_address: '0x' + '11'.repeat(20) }),
+      clientNonce
+    );
+    expect(result.signingKeyBound).toBe(false);
+    expect(result.verificationLevel).toBe('none');
+    expect(result.errors).toContainEqual(expect.stringContaining('signing_address'));
+  });
+
+  it('accepts a signing_address matching signing_key (with or without 0x)', async () => {
+    const hexAddr = toHex(ethAddr);
+    const withPrefix = await verifyAttestation(
+      makeResponse({ signing_address: `0x${hexAddr.toUpperCase()}` }),
+      clientNonce
+    );
+    expect(withPrefix.errors).toEqual([]);
+    expect(withPrefix.signingKeyBound).toBe(true);
+
+    const withoutPrefix = await verifyAttestation(
+      makeResponse({ signing_address: hexAddr }),
+      clientNonce
+    );
+    expect(withoutPrefix.errors).toEqual([]);
+  });
+
+  it('never reports verificationLevel dcap or measured when binding or debug checks fail', async () => {
+    const wrongNonce = crypto.getRandomValues(new Uint8Array(32));
+    const reportData = buildReportData(ethAddr, wrongNonce);
+    const result = await verifyAttestation(
+      makeResponse({ quoteOverrides: { reportData, debugMode: true } }),
+      clientNonce,
+      {
+        dcapVerifier: async () => ({ status: 'UpToDate', advisoryIds: [] }),
+        expectedMeasurements: { mrTd: '0'.repeat(96) },
+      }
+    );
+    expect(result.dcapVerified).toBe(true);
+    expect(result.debugMode).toBe(true);
+    expect(result.nonceVerified).toBe(false);
+    expect(result.verificationLevel).toBe('none');
+  });
+
+  it('parses TDX Quote v5 (TD10 body type 2 and TD15 body type 3) at offset 54', async () => {
+    const buildV5Quote = (bodyType: 2 | 3, bodySize: number) => {
+      const quote = new Uint8Array(54 + bodySize);
+      quote[0] = 5; // version = 5
+      quote[4] = 0x81; // teeType = TDX
+      quote[48] = bodyType; // bodyType uint16LE
+      quote[50] = bodySize & 0xff;
+      quote[51] = (bodySize >> 8) & 0xff;
+      quote.set(buildReportData(ethAddr, clientNonce), 54 + 520);
+      return toHex(quote);
+    };
+
+    const td10 = await verifyAttestation(
+      makeResponse({ intel_quote: buildV5Quote(2, 584) }),
+      clientNonce
+    );
+    expect(td10.errors).toEqual([]);
+    expect(td10.verificationLevel).toBe('binding');
+
+    const td15 = await verifyAttestation(
+      makeResponse({ intel_quote: buildV5Quote(3, 648) }),
+      clientNonce
+    );
+    expect(td15.errors).toEqual([]);
+    expect(td15.verificationLevel).toBe('binding');
+  });
+
+  it('rejects unsupported TDX quote versions', async () => {
+    const quote = new Uint8Array(632);
+    quote[0] = 3; // SGX v3
+    quote[4] = 0x81;
+    const result = await verifyAttestation(
+      makeResponse({ intel_quote: toHex(quote) }),
+      clientNonce
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('Unsupported TDX quote version'));
+  });
+
+  it('accepts whitespace-wrapped base64 quotes', async () => {
+    const response = makeResponse();
+    const quoteBytes = fromHex(response.intel_quote!);
+    const b64 = btoa(String.fromCharCode(...quoteBytes));
+    response.intel_quote = `${b64.slice(0, 64)}\n${b64.slice(64)}\n`;
+    const result = await verifyAttestation(response, clientNonce);
+    expect(result.errors).toEqual([]);
+  });
+
+  it('fails closed on undefined expectedMeasurements entries and non-string response.nonce without throwing', async () => {
+    const res1 = await verifyAttestation(makeResponse(), clientNonce, {
+      dcapVerifier: async () => ({ status: 'UpToDate', advisoryIds: [] }),
+      expectedMeasurements: { mrTd: '0'.repeat(96), rtMr0: undefined },
+    });
+    expect(res1.measurementsVerified).toBe(false);
+    expect(res1.verificationLevel).toBe('dcap');
+    expect(res1.errors).toContainEqual(expect.stringContaining('rtMr0'));
+
+    const res2 = await verifyAttestation(
+      makeResponse({ nonce: 12345 as unknown as string }),
+      clientNonce
+    );
+    expect(res2.errors).toContainEqual(expect.stringContaining('response nonce does not match'));
+  });
+});
+
+describe('DCAP TCB status allow-list', () => {
+  const privKey = utils.randomSecretKey();
+  const pubKey = getPublicKey(privKey, false);
+  const pubKeyHex = toHex(pubKey);
+  const ethAddr = deriveEthAddress(pubKeyHex);
+  const clientNonce = new Uint8Array(32);
+  clientNonce[0] = 7;
+  const reportData = new Uint8Array(64);
+  reportData.set(ethAddr, 0);
+  reportData.set(clientNonce, 32);
+  const quote = new Uint8Array(632);
+  quote[0] = 4;
+  quote[4] = 0x81;
+  quote.set(reportData, 568);
+  const response: AttestationResponse = {
+    nonce: toHex(clientNonce),
+    model: 'e2ee-test',
+    signing_key: pubKeyHex,
+    intel_quote: toHex(quote),
+  };
+
+  it.each([
+    'UpToDate',
+    'SWHardeningNeeded',
+    'ConfigurationNeeded',
+    'ConfigurationAndSWHardeningNeeded',
+  ])('accepts TCB status %s', async (status) => {
+    const result = await verifyAttestation(response, clientNonce, async () => ({
+      status,
+      advisoryIds: [],
+    }));
+    expect(result.errors).toEqual([]);
+    expect(result.dcapVerified).toBe(true);
+  });
+
+  it.each([
+    'OutOfDate',
+    'OutOfDateConfigurationNeeded',
+    'TDRelaunchAdvised',
+    'TDRelaunchAdvisedConfigurationNeeded',
+    'Revoked',
+    'Unknown',
+    'StatusAddedLater',
+  ])('rejects TCB status %s', async (status) => {
+    const result = await verifyAttestation(response, clientNonce, async () => ({
+      status,
+      advisoryIds: [],
+    }));
+    expect(result.errors).toEqual([expect.stringContaining(status)]);
+    expect(result.dcap?.status).toBe(status);
+    expect(result.dcapVerified).toBe(false);
   });
 });
