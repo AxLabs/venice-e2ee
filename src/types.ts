@@ -19,6 +19,7 @@ export type DcapVerifier = (quoteBytes: Uint8Array) => Promise<DcapVerifyResult>
 export interface VeniceE2EEOptions {
   apiKey: string;
   baseUrl?: string;
+  /** How long an attested model key is reused before the model is attested again, in ms. Default: 30 minutes */
   sessionTTL?: number;
   /** Set to false to skip TEE attestation verification. Default: true */
   verifyAttestation?: boolean;
@@ -40,6 +41,7 @@ export interface VeniceE2EEOptions {
   allowPlaintextResponses?: boolean;
 }
 
+/** One client key pair for one model. Use a new session for every request, then end it. */
 export interface E2EESession {
   privateKey: Uint8Array;
   publicKey: Uint8Array;

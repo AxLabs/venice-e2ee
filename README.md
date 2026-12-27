@@ -30,7 +30,8 @@ import { createVeniceE2EE } from '@axlabs/venice-e2ee';
 
 const e2ee = createVeniceE2EE({ apiKey: 'your-venice-api-key' });
 
-// Create session (fetches TEE attestation, verifies quote, ECDH key exchange)
+// Create a session for this request: a new key pair, and an attested model key
+// (fetched and verified on first use, then cached)
 const session = await e2ee.createSession('e2ee-qwen3-5-122b-a10b');
 
 // Inspect attestation result
@@ -60,34 +61,47 @@ const response = await fetch('https://api.venice.ai/api/v1/chat/completions', {
 for await (const event of e2ee.decryptStream(response.body, session)) {
   if (event.kind === 'content') process.stdout.write(event.content);
 }
+
+// Wipe the private key. In real code, do this in a `finally` block.
+e2ee.endSession(session);
 ```
+
+### Parallel requests
+
+One instance can serve any number of requests and models at the same time. Create a session for every request:
+
+- **Your key pair** is new for every session, so a session can't break another one's reply. Creating one takes a few milliseconds.
+- **The model's attested key** is cached per model for `sessionTTL` and shared. Simultaneous first requests for a model wait for the same attestation.
+
+You can also use one session for several requests to the same model. Then end it after the last reply.
 
 ## API
 
 ### `createVeniceE2EE(options)`
 
-Creates an E2EE instance with session caching and attestation verification.
+Creates an E2EE instance that verifies attestations and caches the attested model keys.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `apiKey` | `string` | required | Venice API key |
 | `baseUrl` | `string` | `https://api.venice.ai` | API base URL |
-| `sessionTTL` | `number` | `1800000` (30 min) | Session cache TTL in ms |
-| `verifyAttestation` | `boolean` | `true` | Verify TEE attestation on session creation |
+| `sessionTTL` | `number` | `1800000` (30 min) | How long an attested model key is reused before the model is attested again, in ms |
+| `verifyAttestation` | `boolean` | `true` | Verify the TEE attestation of a model before its key is used |
 | `dcapVerifier` | `DcapVerifier` | — | Optional full DCAP verifier (see below) |
 | `allowPlaintextResponses` | `boolean` | `false` | Return unencrypted response content instead of throwing. Leave off unless you need it: with it on, a server that stops encrypting goes unnoticed |
 
 Returns an object with:
 
-- **`createSession(modelId)`** — Generates ephemeral keypair, fetches TEE attestation, verifies the TDX quote, derives AES key. Returns an `E2EESession` with attestation results. Throws if verification fails. Sessions are cached per model with a 30-minute TTL.
+- **`createSession(modelId)`** — Returns a new `E2EESession` with its own key pair, and the attestation result. Fetches and verifies the TEE attestation if the model has no cached key. Throws if verification fails.
 - **`encrypt(messages, session)`** — Encrypts message `content`. `user` and `system` content is always ciphertext. Non-empty assistant and `tool` content (including tool results) is encrypted too. `tool_calls`, `tool_call_id`, and `name` are copied through in the clear, and `content: null` stays `null`. Returns `{ encryptedMessages, headers, veniceParameters }`.
 - **`decryptChunk(hexChunk, session)`** — Decrypts a single response chunk (hex-encoded ciphertext with embedded server ephemeral key). Throws if the chunk is not encrypted; empty and whitespace-only chunks are returned as is.
 - **`decryptStream(body, session)`** — Async generator that parses an SSE stream and yields structured events: `{ kind: 'content', content }` (decrypted), `{ kind: 'tool_calls', tool_calls }` (unchanged), and `{ kind: 'finish', finish_reason }`. Throws on unencrypted content, a malformed event, a stream that ends without `[DONE]`, or an error Venice reports mid-stream (`VeniceStreamError`, with Venice's `code` and `type`). Events yielded before the error are not withdrawn, so discard partial output.
-- **`clearSession()`** — Zeroizes the private key and clears the cached session.
+- **`endSession(session)`** — Zeroizes the session's private key. Call it when the reply has been read or has failed. Using the session afterwards throws. Without this call, the key stays in memory until garbage collection.
+- **`clearSession()`** — Forgets all cached model keys, so the next `createSession` attests the model again. Existing sessions keep working; end them with `endSession`.
 
 ## Attestation verification
 
-Every `createSession` call fetches a TDX attestation quote from Venice and verifies it client-side:
+The first `createSession` call for a model, and the first one after `sessionTTL`, fetches a TDX attestation quote from Venice and verifies it client-side:
 
 1. **Nonce binding** — confirms the client nonce appears in REPORTDATA (raw or SHA-256)
 2. **Signing key binding** — confirms the signing key's Ethereum address matches REPORTDATA
@@ -188,7 +202,7 @@ Each response chunk uses a fresh server ephemeral key, so every chunk requires i
 - Client nonce prevents replay attacks
 - Debug-mode TEEs are rejected
 - ECDH intermediates are zeroized after key derivation
-- Private keys are zeroized on session clear/replacement
+- A session's private key is zeroized by `endSession`
 
 **What's not verified client-side (by default):**
 - TDX quote signature chain (available via optional DCAP verifier)
