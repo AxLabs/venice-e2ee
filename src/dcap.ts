@@ -13,14 +13,40 @@
  */
 import type { DcapVerifier, DcapVerifyResult } from './types.js';
 
-// Dynamic import to avoid hard dependency — @phala/dcap-qvl is a peer dep
-async function loadPhala(): Promise<typeof import('@phala/dcap-qvl')> {
+interface PhalaDcapModule {
+  PHALA_PCCS_URL: string;
+  getCollateralAndVerify(
+    quoteBytes: Uint8Array,
+    pccsUrl: string
+  ): Promise<{ status: unknown; advisory_ids?: unknown[] }>;
+}
+
+// Keep the package name indirect so TypeScript and browser bundlers do not
+// require an optional peer dependency unless the verifier is actually used.
+async function loadPhala(): Promise<PhalaDcapModule> {
+  const packageName = '@phala/dcap-qvl';
   try {
-    return await import('@phala/dcap-qvl');
-  } catch {
-    throw new Error(
-      '@phala/dcap-qvl is required for DCAP verification. Install it: npm install @phala/dcap-qvl'
-    );
+    return await import(packageName) as PhalaDcapModule;
+  } catch (error: unknown) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    const message = error instanceof Error ? error.message : String(error);
+    const missingPeer =
+      message.includes(packageName) &&
+      (code === 'ERR_MODULE_NOT_FOUND' ||
+        code === 'MODULE_NOT_FOUND' ||
+        /(?:Cannot find (?:package|module)|Could not resolve|Failed to resolve module specifier)/i.test(
+          message
+        ));
+    if (missingPeer) {
+      throw new Error(
+        '@phala/dcap-qvl is required for DCAP verification. Install it: npm install @phala/dcap-qvl',
+        { cause: error }
+      );
+    }
+    throw new Error(`Failed to load ${packageName}: ${message}`, { cause: error });
   }
 }
 
@@ -34,6 +60,9 @@ async function loadPhala(): Promise<typeof import('@phala/dcap-qvl')> {
  * - TCB level evaluation
  * - Revocation checking against CRLs signed by Intel
  *
+ * Version 0.7.5 or later is required so revocation lists are authenticated
+ * against Intel before they are trusted.
+ *
  * @param pccsUrl - PCCS server URL for collateral fetching. Default: Phala PCCS (https://pccs.phala.network)
  */
 export function createDcapVerifier(pccsUrl?: string): DcapVerifier {
@@ -44,7 +73,9 @@ export function createDcapVerifier(pccsUrl?: string): DcapVerifier {
 
     return {
       status: String(result.status),
-      advisoryIds: [...result.advisory_ids],
+      advisoryIds: Array.isArray(result.advisory_ids)
+        ? result.advisory_ids.map(String)
+        : [],
     };
   };
 }

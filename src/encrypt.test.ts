@@ -143,4 +143,19 @@ describe('encrypt tool messages', () => {
     expect(encryptedMessages[3].content).toMatch(/^[0-9a-f]+$/i);
     expect(await decryptWire(encryptedMessages[3].content!, modelPrivateKey)).toBe('');
   });
+
+  it('flattens multipart user content before encrypting it', async () => {
+    const { session, modelPrivateKey } = await sessionPair();
+    const e2ee = createVeniceE2EE({ apiKey: 'test', verifyAttestation: false });
+
+    const { encryptedMessages } = await e2ee.encrypt(
+      [{ role: 'user', content: [{ type: 'text', text: 'hello from parts' }] }],
+      session
+    );
+
+    expect(encryptedMessages[0].content).not.toBe('hello from parts');
+    expect(await decryptWire(encryptedMessages[0].content!, modelPrivateKey)).toBe(
+      'hello from parts'
+    );
+  });
 });
